@@ -47,9 +47,17 @@ def connect(db_path: str | Path, *, autocommit: bool = False) -> sqlite3.Connect
 def init_db(db_path: str | Path) -> None:
     con = connect(db_path, autocommit=True)
     try:
+        _migrate(con)
         con.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
     finally:
         con.close()
+
+
+def _migrate(con: sqlite3.Connection) -> None:
+    """老库就地升级：orders 补 job_uuid 列（须在 schema.sql 建索引之前执行）。"""
+    cols = {row["name"] for row in con.execute("PRAGMA table_info(orders)")}
+    if cols and "job_uuid" not in cols:
+        con.execute("ALTER TABLE orders ADD COLUMN job_uuid TEXT")
 
 
 def query_one(db_path: str | Path, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Row | None:

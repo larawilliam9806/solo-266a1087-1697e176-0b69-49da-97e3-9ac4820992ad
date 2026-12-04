@@ -3,14 +3,18 @@
 - 提交即写 jobs 表（queued）并放入进程内 queue.Queue；
 - 单个 worker 线程按 FIFO 串行执行 merge / create_order，与合库写事务天然互斥；
 - 记录 enqueued/started/finished 毫秒时间戳，页面据此显示“实际等待时长”；
-- 进程重启时把残留 running 重置为 queued 并恢复队列（合库/开单均为事务性写入）。
+- 进程重启时把残留 running 重置为 queued 并恢复队列；开单 handler 以任务 UUID
+  为幂等键（orders.job_uuid），“订单已入库、回执未写”后重放不会多开单/误报重号。
 
 自测时可关闭后台线程，由测试调用 drain()/process(uuid) 同步执行。
+环境变量 QUEUE_CRASH_POINT=before_handler|after_handler 为崩溃恢复自测的故障注入点
+（os._exit 模拟掉电），正常部署不要设置。
 """
 from __future__ import annotations
 
 import json
 import logging
+import os
 import queue
 import sqlite3
 import threading
@@ -142,8 +146,15 @@ class JobQueue:
             self._finish_failed(job, f"未知任务类型: {job['kind']}", started_ms)
             return
 
+        # 故障注入（仅崩溃恢复自测）：在领取后/业务提交后、回执写入前模拟掉电
+        crash_point = os.environ.get("QUEUE_CRASH_POINT", "")
+        if crash_point == "before_handler":
+            os._exit(42)
+
         try:
             result = handler(payload, job) or {}
+            if crash_point == "after_handler":
+                os._exit(42)
             self._finish_succeeded(job, result, started_ms)
         except Exception as exc:
             log.exception("job %s (%s) failed", job_uuid, job["kind"])

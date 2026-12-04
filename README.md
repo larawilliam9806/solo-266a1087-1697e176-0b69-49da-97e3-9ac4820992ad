@@ -37,6 +37,7 @@
 ├── scripts/
 │   ├── make_samples.py    # 重新生成样例 / 压测分库
 │   ├── selftest.py        # 端到端自测（自动拉起 gunicorn）
+│   ├── crash_recovery_demo.py  # 开单崩溃恢复演示（真实进程掉电）
 │   └── smoke_demo.py      # 提交样例 + SEED_DEMO 演示路径冒烟
 ├── tests/                 # pytest 单元/集成测试
 ├── Dockerfile
@@ -134,8 +135,13 @@ CENTRAL_DB=./data/central.db UPLOAD_DIR=./data/uploads SEED_DEMO=1 \
   合库是一个 `BEGIN IMMEDIATE` 大事务，开单也是独立短事务。
 - 上传请求线程只做保存、哈希、批次/任务行写入（短事务）；合库期间并发开单的任务行可正常提交，
   任务在 FIFO 队列中等待，`queue_wait_ms`（开始−提交）与 `total_wait_ms`（完成−提交）如实记录。
-- 任务状态持久化在 `jobs` 表；进程重启时残留 `running` 重置为 `queued` 并恢复队列
-  （合库/开单均事务化，重跑安全）；任务领取带 `status='queued'` 条件原子更新。
+- 任务状态持久化在 `jobs` 表；进程重启时残留 `running` 重置为 `queued` 并恢复队列；
+  任务领取带 `status='queued'` 条件原子更新。
+- **开单崩溃恢复**：订单行记录开单任务的 `job_uuid`（`orders.job_uuid` 唯一索引）。
+  若进程在“订单已入库、任务回执未写”之间退出，重启重放该任务时凭 `job_uuid` 找回
+  首次入库的订单直接回执——自动编号不多开单、手填单号不误报重号；尚未入库的任务
+  正常继续开单；相同内容两次提交是两个任务、仍各开一单；手填单号被其他订单真正占用
+  仍报重号。合库重跑由 `number_mappings` 唯一约束 + 已入库跳过保证幂等。
 - 重号判定集合在合库事务开始时快照中心全部 `order_no`，事务内把本批已分配号也加入集合，
   保证批内不撞号；换号生成器对 `原号-门店` 再撞号追加 `-2/-3`。
 
@@ -144,7 +150,7 @@ CENTRAL_DB=./data/central.db UPLOAD_DIR=./data/uploads SEED_DEMO=1 \
 ```bash
 pip install -r requirements-dev.txt
 
-# 1) 单元/集成测试（15 项：换号规则、孤儿回滚、重传幂等、并发入队、表单流程等）
+# 1) 单元/集成测试（24 项：换号规则、孤儿回滚、重传幂等、并发入队、表单流程、开单崩溃恢复等）
 python -m pytest tests/
 
 # 2) 端到端自测：自动用 gunicorn 拉起真实服务，27 项断言
@@ -153,6 +159,10 @@ python scripts/selftest.py
 
 # 3) 随仓库样例 + SEED_DEMO 演示路径冒烟
 python scripts/smoke_demo.py
+
+# 4) 开单崩溃恢复演示：真实 gunicorn 进程 SIGKILL/故障注入掉电，12 项断言
+#    （入库前/后中断恢复不多开单、不误报重号、相同内容两次提交各开一单、真实重号仍报错）
+python scripts/crash_recovery_demo.py
 ```
 
 实测结果与未完成项见 [`DELIVERY.md`](DELIVERY.md)。

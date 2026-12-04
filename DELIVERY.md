@@ -176,8 +176,108 @@ pip install -r requirements-dev.txt
 python -m pytest tests/
 python scripts/selftest.py
 python scripts/smoke_demo.py
+python scripts/crash_recovery_demo.py   # 开单崩溃恢复演示（见第六节）
 
 # Docker 演示
 docker compose up --build
 # 打开 http://localhost:8000，按 samples/README.md 上传 samples/ 下三个样例
 ```
+
+---
+
+# 追加交付：开单崩溃恢复修复（2026-12-04）
+
+> 问题：从网页提交中心订单后，若服务在“订单已入库、任务回执尚未写好”时退出，
+> 重启会让自动编号多开一单，也会让手填单号的任务误报重号。
+
+## 六、问题根因与修复方案
+
+### 根因
+
+开单链路有两个独立事务：① `create_central_order` 的订单事务（orders + order_items，COMMIT）；
+② 队列 worker 的回执事务（`_finish_succeeded` 把结果写回 `jobs` 表）。进程在两者之间退出时，
+订单已落库而任务停在 `running`；重启恢复（`_recover_pending`）把它重置为 `queued` 重放，
+handler 无法识别“这单我开过了”：
+
+- **自动编号**：重放再次取号 → 同一提交开出第二张单（复现：`C…0001` 与 `C…0002` 两张）；
+- **手填单号**：重放撞见自己上次写入的单号 → `OrderNoConflictError`，任务误报“已存在（更早入库）”。
+
+### 修复：以任务 UUID 为幂等键的开单恢复
+
+- `orders` 表新增 `job_uuid` 列（`schema.sql` + `db.py::_migrate` 对老库 `ALTER TABLE` 补列），
+  并建唯一索引 `idx_orders_job_uuid`：同一开单任务最多对应一张订单（合库/种子单为 NULL，不受影响）。
+- `create_central_order(..., job_uuid=...)`：进入 `BEGIN IMMEDIATE` 后先按 `job_uuid` 查已入库订单——
+  命中则直接 COMMIT 并回执**首次结果**（`order_id/order_no/total_amount/item_count`，附 `recovered: 1`），
+  不再取号、不再插单；未命中走原流程，插入时把 `job_uuid` 写进订单行。
+  `handle_create_order` 从队列任务行取 `job_uuid` 传入；无任务的直接调用退化为普通开单。
+- 任务页（`job.html` 服务端渲染与 `app.js` 轮询渲染）在 `recovered` 结果上追加提示
+  “服务曾在开单后重启：该订单在重启前已入库，保留原单号与明细，未重复开单”。
+- `queue.py` 增加仅自测用的故障注入点 `QUEUE_CRASH_POINT=before_handler|after_handler`
+  （`os._exit` 模拟掉电，正常部署不设置）。
+
+### 修好的行为（与需求逐条对应）
+
+| 需求 | 行为 |
+| --- | --- |
+| 重启后仍从原任务页查看结果 | `jobs` 行持久化，原 `/jobs/<uuid>` 页恢复后显示成功、原单号、详情链接与恢复提示 |
+| 同一次提交只产生一张含完整明细的订单 | 重放凭 `job_uuid` 命中首次订单直接回执；唯一索引兜底；明细随首次事务完整入库 |
+| 已入库的保留原单号和详情链接 | 回执返回首次 `order_no/order_id`（含自动编号原号码），任务页链接到原订单详情 |
+| 尚未入库的继续开单 | 查不到 `job_uuid` 对应订单 → 走正常开单流程（排队中/已领取未提交两种中断均覆盖） |
+| 相同内容分两次提交各开一单 | 两次提交是两个任务（两个 `job_uuid`），各自正常开单、单号不同 |
+| 手填单号确实被占用仍提示重号 | 只有 `job_uuid` 命中本任务订单才恢复；被其他任务/迁入单占用的单号仍 `OrderNoConflictError` |
+
+## 七、本次改动核对（交付前自查）
+
+改动文件（均未 git commit，工作区交付）：
+
+- `app/schema.sql`：`orders.job_uuid` 列 + `idx_orders_job_uuid` 唯一索引；
+- `app/db.py`：`init_db` 增加 `_migrate`（老库补列，先于建索引）；
+- `app/services.py`：`create_central_order` 幂等恢复与 `job_uuid` 落库；`handle_create_order` 传任务 UUID；
+- `app/queue.py`：故障注入点 + 注释更新（恢复语义）；
+- `app/templates/job.html`、`app/static/app.js`：恢复提示；
+- `tests/test_order_recovery.py`（新增 9 项）、`scripts/crash_recovery_demo.py`（新增 12 项 E2E）；
+- `README.md`、本文件。
+- 核对：`ruff check app scripts tests run.py wsgi.py` → All checks passed；
+  `python -m compileall app scripts tests` 通过；`create_central_order` 唯一其它调用点
+  （`tests/test_merge.py`）不受签名变化影响（`job_uuid` 为追加默认参数）；
+  合库（merge）恢复原本即幂等（`number_mappings` 唯一 + 已入库跳过），本次未改动。
+
+## 八、验证结果（本环境真实执行）
+
+1. **复现**：修复前用脚本模拟“订单提交后、回执写入前退出”→ 自动编号开出
+   `C…0001`/`C…0002` 两张、手填单号任务 failed 误报“已存在”；修复后同脚本：
+   两种场景均只有 1 张订单、任务 succeeded、`recovered=1`、保留原单号。
+2. **pytest**：`python -m pytest tests/` → **24 passed**（原 15 项 + 新增 9 项恢复测试：
+   入库后中断自动编号/手填单号、排队中中断、领取后提交前中断、相同内容两次提交、
+   真实重号（任务单与迁入单占用）、终态任务重放 no-op、老库迁移、新库 schema）。
+3. **真实进程掉电 E2E**：`python scripts/crash_recovery_demo.py` → **12/12 PASSED**。
+   用真实 gunicorn 进程：A. 任务 queued 时 SIGKILL → 重启后成功且只开一单；
+   B1. `after_handler` 掉电（实测掉电瞬间订单已入库、任务停 `running`）→ 重启后原任务页
+   成功、原单号 `C…0002`、`recovered=1`、明细 2 条完整、页面含恢复提示与详情链接；
+   B2. 手填 `CRASH-M1` 同场景 → 成功不误报；C. `before_handler` 掉电 → 继续开单只一张；
+   D. 相同内容两次提交 → 两单两号；E. 再提交 `CRASH-M1` → failed 提示“已存在”且未写入；
+   收尾 `integrity_check=ok`、无重复单号。
+4. **回归**：`scripts/selftest.py` → **27/27 PASSED**；`scripts/smoke_demo.py` → **DEMO SMOKE PASSED**。
+5. **Docker Compose 演示**：本沙箱仍无 docker/容器运行时（无 `docker` 二进制、无
+   `/var/run/docker.sock`、无 root），未能实际 `docker compose up`。已静态校验
+   `docker-compose.yml`（YAML 解析、端口/环境/卷）与 `Dockerfile`；并用**与 Dockerfile CMD
+   逐字相同的 gunicorn 命令 + compose 的环境变量**（`SEED_DEMO=1`、端口 8000）做实机演示：
+   原开单页 `/orders/new` 200 → 提交自动编号单 → 302 到任务页 → 订单落库后整组 SIGKILL
+   → 重启 → 原任务页 `/jobs/<uuid>` 显示成功、原单号 `C20261205000001`、`recovered=1`、
+   详情链接与完整明细，库中仅 1 单；手填 `COMPOSE-M9` 同场景恢复成功、库中仅 1 张。
+   在有 Docker 的机器上 `docker compose up --build` 后操作路径完全相同
+   （compose 的 `restart: unless-stopped` 即演示中的“重启”）。
+
+## 九、未完成项与已知限制（本次修复新增）
+
+1. **仍未在真实 Docker 守护进程内验证**：同第五节原因；容器入口命令与已通过掉电 E2E 的
+   gunicorn 命令逐字一致，compose 配置已静态校验。
+2. **升级前遗留的受损任务不追溯**：若旧版本运行期间已有“订单已入库、回执未写”的任务
+   （订单行无 `job_uuid`），升级到本版后该任务重放仍会多开一单/报重号一次；
+   升级后新提交的任务全部受幂等保护。如需清理遗留，可按 `jobs` 表 `running` 任务与
+   订单创建时间人工核对（未提供自动迁移，因无法可靠区分“自己开的单”与“真实重号”）。
+3. **故障注入点留在生产代码中**：`QUEUE_CRASH_POINT` 环境变量未设置时零影响；
+   设置后会让 worker 进程 `os._exit`——仅用于崩溃恢复自测，部署时不要设置。
+4. **浏览器双击/重复提交不做去重**：两次 POST 是两个任务、按需求各开一单；
+   如需“同一浏览器表单只开一单”，需另加表单令牌/客户端幂等键（未做）。
+5. 其余限制（单进程队列、无认证等）同第四节，不变。

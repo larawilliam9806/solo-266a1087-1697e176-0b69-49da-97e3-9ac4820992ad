@@ -607,8 +607,14 @@ def _next_central_order_no(con: sqlite3.Connection, prefix: str) -> str:
     return candidate
 
 
-def create_central_order(db_path: str | Path, payload: dict[str, Any], prefix: str = "C") -> dict[str, Any]:
-    """在中心库开一张订单（由队列 worker 串行调用）。"""
+def create_central_order(db_path: str | Path, payload: dict[str, Any], prefix: str = "C",
+                         job_uuid: str | None = None) -> dict[str, Any]:
+    """在中心库开一张订单（由队列 worker 串行调用）。
+
+    job_uuid 是本次开单任务的幂等键：订单与任务回执是两个事务，若进程在
+    “订单已提交、回执未写”之间退出，重启后任务会被重放；此时凭 job_uuid
+    找回首次入库的订单直接回执，既不多开单（自动编号），也不误报重号（手填单号）。
+    """
     customer_name = _text(payload.get("customer_name"))
     if not customer_name:
         raise OrderValidationError("请填写客户名称。")
@@ -622,6 +628,21 @@ def create_central_order(db_path: str | Path, payload: dict[str, Any], prefix: s
     try:
         con.execute("BEGIN IMMEDIATE")
         try:
+            if job_uuid:
+                existing = con.execute(
+                    "SELECT id, order_no, total_amount, item_count FROM orders WHERE job_uuid=?",
+                    (job_uuid,),
+                ).fetchone()
+                if existing is not None:
+                    # 崩溃恢复：本任务的订单此前已入库，回执首次结果，不再开单
+                    con.execute("COMMIT")
+                    return {
+                        "order_id": existing["id"],
+                        "order_no": existing["order_no"],
+                        "total_amount": existing["total_amount"],
+                        "item_count": existing["item_count"],
+                        "recovered": 1,
+                    }
             if explicit_no:
                 if con.execute("SELECT 1 FROM orders WHERE order_no=?", (explicit_no,)).fetchone():
                     raise OrderNoConflictError(
@@ -637,9 +658,9 @@ def create_central_order(db_path: str | Path, payload: dict[str, Any], prefix: s
                 """INSERT INTO orders(
                        order_no, store_code, store_name, original_order_no, source, status,
                        customer_name, contact, remark, total_amount, item_count, occurred_at,
-                       batch_id, created_at)
-                   VALUES (?, NULL, '中心', NULL, 'central', ?, ?, ?, ?, ?, ?, '', NULL, ?)""",
-                (order_no, status, customer_name, contact, remark, total, len(items), ts),
+                       batch_id, job_uuid, created_at)
+                   VALUES (?, NULL, '中心', NULL, 'central', ?, ?, ?, ?, ?, ?, '', NULL, ?, ?)""",
+                (order_no, status, customer_name, contact, remark, total, len(items), job_uuid, ts),
             )
             order_id = int(cur.lastrowid)
             for idx, it in enumerate(items, start=1):
@@ -666,7 +687,9 @@ def create_central_order(db_path: str | Path, payload: dict[str, Any], prefix: s
 
 def handle_create_order(db_path: str | Path, payload: dict[str, Any], job: sqlite3.Row | None = None,
                         prefix: str = "C") -> dict[str, Any]:
-    return create_central_order(db_path, payload, prefix=prefix)
+    # 把任务 UUID 作为开单幂等键传入；直接调用（无任务）时退化为普通开单
+    job_uuid = job["job_uuid"] if job is not None else None
+    return create_central_order(db_path, payload, prefix=prefix, job_uuid=job_uuid)
 
 
 # ---------------------------------------------------------------- 查询

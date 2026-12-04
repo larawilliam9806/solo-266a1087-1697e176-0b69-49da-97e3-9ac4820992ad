@@ -167,6 +167,9 @@
       return '<div class="alert-box alert-info">✅ 中心订单已创建：单号 <strong class="mono">' +
         escapeHtml(r.order_no) + "</strong>，金额 ¥" + Number(r.total_amount || 0).toFixed(2) +
         "，明细 " + (r.item_count || 0) + " 条。" +
+        (r.recovered
+          ? '<div class="small muted mt-2">服务曾在开单后重启：该订单在重启前已入库，保留原单号与明细，未重复开单。</div>'
+          : "") +
         ' <a class="btn btn-primary btn-sm mt-2" href="/orders/' + r.order_id + '">查看订单</a>' +
         ' <a class="btn btn-secondary btn-sm mt-2" href="/orders/new">再开一单</a></div>';
     }

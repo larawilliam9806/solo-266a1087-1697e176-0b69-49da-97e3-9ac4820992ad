@@ -51,6 +51,9 @@
         <div class="alert-box alert-info">
           ✅ 中心订单已创建：单号 <strong class="mono">{{ result.order_no }}</strong>，
           金额 ¥{{ '%.2f'|format(result.total_amount or 0) }}，明细 {{ result.item_count }} 条。
+          {% if result.recovered %}
+            <div class="small muted mt-2">服务曾在开单后重启：该订单在重启前已入库，保留原单号与明细，未重复开单。</div>
+          {% endif %}
           <div class="mt-2">
             <a class="btn btn-primary btn-sm" href="{{ url_for('main.order_detail', order_id=result.order_id) }}">查看订单</a>
             <a class="btn btn-secondary btn-sm" href="{{ url_for('main.order_new') }}">再开一单</a>

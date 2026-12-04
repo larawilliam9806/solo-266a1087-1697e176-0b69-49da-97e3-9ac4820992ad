@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS orders (
     item_count          INTEGER NOT NULL DEFAULT 0,
     occurred_at         TEXT NOT NULL DEFAULT '',  -- 分库中的原下单时间（如有）
     batch_id            INTEGER REFERENCES merge_batches(id),
+    job_uuid            TEXT,                     -- 开单任务 UUID：崩溃恢复幂等键（迁入/种子单为 NULL）
     created_at          TEXT NOT NULL             -- 入库时间：重号先后判定的实际依据
 );
 
@@ -80,6 +81,8 @@ CREATE TABLE IF NOT EXISTS number_mappings (
 
 CREATE INDEX IF NOT EXISTS idx_items_order ON order_items(order_id);
 CREATE INDEX IF NOT EXISTS idx_orders_source ON orders(source);
+-- 同一开单任务最多对应一张订单：重启恢复时凭 job_uuid 找回已入库订单，不会多开
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_job_uuid ON orders(job_uuid);
 CREATE INDEX IF NOT EXISTS idx_orders_store_orig ON orders(store_code, original_order_no);
 CREATE INDEX IF NOT EXISTS idx_map_lookup ON number_mappings(store_code, original_order_no);
 CREATE INDEX IF NOT EXISTS idx_map_central ON number_mappings(central_order_no);
